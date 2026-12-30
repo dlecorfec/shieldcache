@@ -108,10 +108,16 @@ type fetchReq struct {
 }
 
 type fetchCall struct {
-	done  chan struct{}
-	item  interface{}
-	err   error
-	entry *Item // original entry, even if evicted; nil if no result can be shared
+	done          chan struct{}
+	item          interface{}
+	err           error
+	entry         *Item // original entry, even if evicted; nil if no result can be shared
+	priorNegative *Item // negative hidden by a rejected positive when this fetch started
+}
+
+type cacheLookup struct {
+	key          string
+	skipNegative *Item // specific to this caller, across all its retries
 }
 
 // negCacheEntry stores an invalid fetch result for negative caching
@@ -368,7 +374,8 @@ func (c *Cache) Fetch(key string, f Fetcher) (interface{}, error) {
 		return nil, ErrClosed
 	}
 	atomic.AddUint64(&c.requests, 1)
-	item, cached, err, refresh := c.tryCache(key, nil)
+	lookup := cacheLookup{key: key}
+	item, cached, err, refresh := c.tryCache(&lookup, nil, nil)
 	if refresh {
 		c.enqueueFetch(key, f, nil)
 	}
@@ -390,7 +397,7 @@ func (c *Cache) Fetch(key string, f Fetcher) (interface{}, error) {
 			c.fetchLock.Unlock()
 			defer c.endFetch(key, call)
 
-			item, cached, err, refresh = c.tryCache(key, nil)
+			item, cached, err, refresh = c.tryCache(&lookup, nil, call)
 			if refresh {
 				c.enqueueFetch(key, f, nil)
 			}
@@ -413,7 +420,7 @@ func (c *Cache) Fetch(key string, f Fetcher) (interface{}, error) {
 			return nil, ErrClosed
 		}
 
-		item, cached, err, refresh = c.tryCache(key, call)
+		item, cached, err, refresh = c.tryCache(&lookup, call, nil)
 		if refresh {
 			c.enqueueFetch(key, f, nil)
 		}
@@ -438,7 +445,8 @@ func (c *Cache) FetchContext(ctx context.Context, key string, f ContextFetcher) 
 		return nil, ErrClosed
 	}
 	atomic.AddUint64(&c.requests, 1)
-	item, cached, err, refresh := c.tryCache(key, nil)
+	lookup := cacheLookup{key: key}
+	item, cached, err, refresh := c.tryCache(&lookup, nil, nil)
 	if refresh {
 		c.enqueueFetch(key, nil, f)
 	}
@@ -465,7 +473,7 @@ func (c *Cache) FetchContext(ctx context.Context, key string, f ContextFetcher) 
 			defer c.endFetch(key, call)
 
 			// A previous fetch may have populated the cache after our initial miss.
-			item, cached, err, refresh = c.tryCache(key, nil)
+			item, cached, err, refresh = c.tryCache(&lookup, nil, call)
 			if refresh {
 				c.enqueueFetch(key, nil, f)
 			}
@@ -493,7 +501,7 @@ func (c *Cache) FetchContext(ctx context.Context, key string, f ContextFetcher) 
 			return nil, ErrClosed
 		}
 
-		item, cached, err, refresh = c.tryCache(key, call)
+		item, cached, err, refresh = c.tryCache(&lookup, call, nil)
 		if refresh {
 			c.enqueueFetch(key, nil, f)
 		}
@@ -529,8 +537,16 @@ func (c *Cache) acquireFetch(ctx context.Context) error {
 }
 
 // tryCache reports the value, whether it can be served, its error, and whether
-// a stale positive hit needs a background refresh.
-func (c *Cache) tryCache(key string, completed *fetchCall) (interface{}, bool, error, bool) {
+// a stale positive hit needs a background refresh. Only the owner passes
+// starting, during its recheck before fetching.
+func (c *Cache) tryCache(lookup *cacheLookup, completed, starting *fetchCall) (interface{}, bool, error, bool) {
+	key := lookup.key
+	// A retry may join another flight before it can fetch. Keep ignoring
+	// the same negative even if that flight only rechecks the cache.
+	if completed != nil && completed.entry == nil && completed.priorNegative != nil {
+		lookup.skipNegative = completed.priorNegative
+	}
+
 	// A zero TTL expires the cache entry, not the result of the fetch
 	// this caller already joined.
 	if completed != nil && completed.entry != nil && completed.entry.ttl == 0 {
@@ -548,11 +564,22 @@ func (c *Cache) tryCache(key string, completed *fetchCall) (interface{}, bool, e
 		// Backend failures leave the old positive in place. Only fall through
 		// for a shareable error; cancellation must not expose an older failure.
 		if completed == nil || completed.entry == nil || completed.err == nil {
+			if starting != nil {
+				starting.priorNegative = c.negCache.peek(key)
+			}
 			return nil, false, nil, false
 		}
 	}
 
 	if item := c.negCache.Get(key); item != nil {
+		// Eviction of the positive must not revive the old error for waiters
+		// or for the waiter that takes ownership of the retry.
+		if item == lookup.skipNegative {
+			if starting != nil {
+				starting.priorNegative = item
+			}
+			return nil, false, nil, false
+		}
 		if item.Expired() {
 			removed := c.negCache.deleteIf(key, item)
 			if !removed || !c.negStale {

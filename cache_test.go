@@ -1259,20 +1259,39 @@ func TestFetchContextCancelsWaitingForFetchLimiter(t *testing.T) {
 
 func TestWaiterRetriesAfterLeaderCancellation(t *testing.T) {
 	cause := errors.New("leader stopped")
+	priorErr := errors.New("earlier backend failure")
 	noNegativeCache := []Option{WithNegSize(0)}
+	onePositive := []Option{WithStale(false), WithSize(1)}
 	tests := []struct {
 		name     string
 		deadline bool
 		fetchErr func(context.Context) error
 		opts     []Option
 		priorErr error
+		evict    bool
+		replace  bool
 	}{
 		{name: "context error", fetchErr: context.Context.Err},
 		{
 			name:     "prior error with rejected stale positive",
 			fetchErr: context.Context.Err,
-			opts:     []Option{WithStale(false)},
-			priorErr: errors.New("earlier backend failure"),
+			opts:     onePositive,
+			priorErr: priorErr,
+		},
+		{
+			name:     "prior error after positive eviction",
+			fetchErr: context.Context.Err,
+			opts:     onePositive,
+			priorErr: priorErr,
+			evict:    true,
+		},
+		{
+			name:     "replacement error after positive eviction",
+			fetchErr: context.Cause,
+			opts:     onePositive,
+			priorErr: priorErr,
+			evict:    true,
+			replace:  true,
 		},
 		{name: "cancel cause", fetchErr: context.Cause},
 		{name: "cancel cause uncached", fetchErr: context.Cause, opts: noNegativeCache},
@@ -1325,6 +1344,13 @@ func TestWaiterRetriesAfterLeaderCancellation(t *testing.T) {
 						if calls != 0 {
 							t.Error("waiter fetched before the leader was canceled")
 						}
+						if tt.evict {
+							c.posCache.Set("other", "other", time.Minute)
+						}
+						if tt.replace {
+							// A refresh can report the same error in a new entry.
+							c.negCache.Set("key", &negCacheEntry{x: "new result", err: tt.priorErr}, time.Minute)
+						}
 						if !tt.deadline {
 							cancel(cause)
 						}
@@ -1336,6 +1362,12 @@ func TestWaiterRetriesAfterLeaderCancellation(t *testing.T) {
 					if leaderValue != "partial" || err != fetchErr || fetchErr == nil {
 						t.Fatalf("leader got (%v, %v), want (partial, %v)", leaderValue, err, fetchErr)
 					}
+					if tt.replace {
+						if calls != 0 || waiterValue != "new result" || waiterErr != tt.priorErr {
+							t.Fatalf("waiter got (%v, %v) in %d calls, want the replacement without retrying", waiterValue, waiterErr, calls)
+						}
+						return
+					}
 					if calls != 1 || waiterValue != "retry" || waiterErr != nil {
 						t.Fatalf("waiter got (%v, %v) in %d calls, want (retry, nil) in one call", waiterValue, waiterErr, calls)
 					}
@@ -1343,6 +1375,68 @@ func TestWaiterRetriesAfterLeaderCancellation(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestWaiterSkipsPriorErrorAcrossCacheOnlyFlight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := New(WithStale(false), WithSize(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		priorErr := errors.New("earlier backend failure")
+		c.posCache.Set("key", "stale", -time.Second)
+		c.negCache.Set("key", &negCacheEntry{err: priorErr}, time.Minute)
+
+		pause := func(store lruStore, at int32) *blockingGetStore {
+			return &blockingGetStore{
+				lruStore: store, key: "key", blockAt: at,
+				missObserved: make(chan struct{}), resume: make(chan struct{}),
+			}
+		}
+		// After the leader's two lookups and the waiter's first, pause an
+		// independent caller that saw the stale positive before eviction.
+		otherMiss := pause(c.posCache, 4)
+		c.posCache = otherMiss
+		// The inner store pauses the waiter, so the other caller reaches
+		// the outer store first, while it owns the next flight.
+		waiterCheck := pause(c.negCache, 1)
+		otherCheck := pause(waiterCheck, 1)
+		c.negCache = otherCheck
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var value interface{}
+		var waiterErr, otherErr error
+		_, err = c.FetchContext(ctx, "key", func(ctx context.Context) (interface{}, bool, error) {
+			go func() {
+				value, waiterErr = c.Fetch("key", func() (interface{}, bool, error) {
+					return "retry", true, nil
+				})
+			}()
+			synctest.Wait()
+			go func() {
+				_, otherErr = c.Fetch("key", func() (interface{}, bool, error) {
+					return "unexpected fetch", true, nil
+				})
+			}()
+			<-otherMiss.missObserved
+			c.posCache.Set("other", "other", time.Minute)
+			cancel()
+			return nil, false, ctx.Err()
+		})
+		<-waiterCheck.missObserved
+		close(otherMiss.resume)
+		<-otherCheck.missObserved
+		close(waiterCheck.resume)
+		synctest.Wait()
+		close(otherCheck.resume)
+		synctest.Wait()
+
+		if err != context.Canceled || otherErr != priorErr || waiterErr != nil || value != "retry" {
+			t.Fatalf("leader error %v, independent error %v, waiter got (%v, %v)", err, otherErr, value, waiterErr)
+		}
+	})
 }
 
 func TestFetchContextCancellationIsNotNegativeCached(t *testing.T) {

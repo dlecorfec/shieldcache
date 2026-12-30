@@ -124,7 +124,8 @@ When the caller's context is canceled or expires, fetcher errors that match
 `ctx.Err()` or `context.Cause(ctx)` via `errors.Is` are returned only to that
 caller. They are not cached or shared. If the stale policy rejects a previous
 positive value, waiting callers coordinate a retry rather than returning an
-error cached before the canceled fetch.
+error cached before the canceled fetch, even if the positive value is evicted
+while they wait. A newer cached result can still satisfy those callers.
 
 For typed results, use the package-level generic helpers. They use the same
 cache coordination and stale/negative-cache behavior without requiring a type
