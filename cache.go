@@ -1,14 +1,13 @@
 // Package shieldcache provides an in-memory LRU cache with extra features inspired by nginx caching.
 // It uses an internal LRU implementation with TTL support.
 //
-// It adds cache locking (prevents 2 concurrent fetches for the same item),
+// It adds cache locking (one foreground fetch per key at a time),
 // infinite serving of stale values in case of fetch errors,
 // asynchronous refresh of stale values,
 // concurrency-limited refresh fetchers,
 // and negative cache.
 //
-// Its usage makes use of a single function Fetch() (no Get()/Set()), which is provided
-// with a closure capturing the parameters necessary to fetch for the given key.
+// Use [Cache.Fetch] or [Cache.FetchContext] with a key and a function to load its value.
 package shieldcache
 
 import (
@@ -100,24 +99,25 @@ type Stats struct {
 	NegativeSize   int64
 }
 
-// fetchReq stores a fetch request for async refresh.
+// fetchReq carries either fetcher without retaining a caller's context for refreshes.
 type fetchReq struct {
 	key  string
 	f    Fetcher
 	fctx ContextFetcher
 }
 
-type fetchCall struct {
-	done          chan struct{}
-	item          interface{}
-	err           error
-	entry         *Item // original entry, even if evicted; nil if no result can be shared
-	priorNegative *Item // negative hidden by a rejected positive when this fetch started
+func (r fetchReq) invoke(ctx context.Context) (interface{}, bool, error) {
+	if r.fctx != nil {
+		return r.fctx(ctx)
+	}
+	return r.f()
 }
 
-type cacheLookup struct {
-	key          string
-	skipNegative *Item // specific to this caller, across all its retries
+type fetchCall struct {
+	done  chan struct{}
+	item  interface{}
+	err   error
+	entry *Item // original entry, even if evicted; nil if no result can be shared
 }
 
 // negCacheEntry stores an invalid fetch result for negative caching
@@ -224,8 +224,8 @@ func WithShards(n int) Option {
 	}
 }
 
-// WithStale allows to decide globally if expired items are served.
-// If false, WithStaleValidator will be ignored.
+// WithStale controls whether expired positive entries can be served.
+// If false, WithStaleValidator is ignored. WithNegStale is independent.
 // Default: true
 func WithStale(useStale bool) Option {
 	return func(c *Cache) {
@@ -357,135 +357,54 @@ func (c *Cache) validateOptions() error {
 	return nil
 }
 
-// Fetch returns an object given its cache key and a Fetcher function for fetching it if
-// it expired or missing.
+// Fetch looks for a fresh or allowed stale positive value first, then a cached
+// error or invalid value. Serving a stale positive requests a background refresh.
 //
-// This function will usually be implemented as a closure in order to capture
-// the various parameters needed for fetching from the backend the entry
-// corresponding to the cache key.
-//
-// Entries are first looked up in the positive cache, then negative, then fetched.
-// Callers already waiting on a fetch share its result even when its TTL is zero.
-//
-// Serving a stale positive entry schedules an asynchronous refresh. If the
-// stale entry is rejected, callers coordinate a foreground fetch instead.
+// On a miss, callers join or start one foreground fetch for the key.
+// Callers already waiting on a fetch share its result even with a zero TTL.
 func (c *Cache) Fetch(key string, f Fetcher) (interface{}, error) {
-	if atomic.LoadUint32(&c.closed) != 0 {
-		return nil, ErrClosed
-	}
-	atomic.AddUint64(&c.requests, 1)
-	lookup := cacheLookup{key: key}
-	item, cached, err, refresh := c.tryCache(&lookup, nil, nil)
-	if refresh {
-		c.enqueueFetch(key, f, nil)
-	}
-	if cached {
-		atomic.AddUint64(&c.hits, 1)
-		return item, err
-	}
-
-	for {
-		if atomic.LoadUint32(&c.closed) != 0 {
-			return nil, ErrClosed
-		}
-
-		c.fetchLock.Lock()
-		call, fetching := c.fetching[key]
-		if !fetching {
-			call = &fetchCall{done: make(chan struct{})}
-			c.fetching[key] = call
-			c.fetchLock.Unlock()
-			defer c.endFetch(key, call)
-
-			item, cached, err, refresh = c.tryCache(&lookup, nil, call)
-			if refresh {
-				c.enqueueFetch(key, f, nil)
-			}
-			if cached {
-				return item, err
-			}
-
-			return c.runFetch(call, context.Background(), func() (interface{}, *Item, error) {
-				return c.cacheItem(key, f)
-			})
-		}
-		c.fetchLock.Unlock()
-
-		select {
-		case <-call.done:
-		case <-c.done:
-			return nil, ErrClosed
-		}
-		if atomic.LoadUint32(&c.closed) != 0 {
-			return nil, ErrClosed
-		}
-
-		item, cached, err, refresh = c.tryCache(&lookup, call, nil)
-		if refresh {
-			c.enqueueFetch(key, f, nil)
-		}
-		if cached {
-			return item, err
-		}
-	}
+	return c.fetch(context.Background(), fetchReq{key: key, f: f})
 }
 
 // FetchContext is like Fetch, but the context can cancel waiting for another
 // goroutine's fetch, waiting for the fetch concurrency limiter, and the fetcher
 // itself. Fetcher errors matching ctx.Err() or context.Cause(ctx) are neither
-// cached nor shared with waiters.
+// cached nor shared. Waiters repeat the normal cache lookup.
 func (c *Cache) FetchContext(ctx context.Context, key string, f ContextFetcher) (interface{}, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	return c.fetch(ctx, fetchReq{key: key, fctx: f})
+}
+
+func (c *Cache) checkRequest(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
 	if atomic.LoadUint32(&c.closed) != 0 {
-		return nil, ErrClosed
+		return ErrClosed
+	}
+	return nil
+}
+
+func (c *Cache) fetch(ctx context.Context, req fetchReq) (interface{}, error) {
+	if err := c.checkRequest(ctx); err != nil {
+		return nil, err
 	}
 	atomic.AddUint64(&c.requests, 1)
-	lookup := cacheLookup{key: key}
-	item, cached, err, refresh := c.tryCache(&lookup, nil, nil)
-	if refresh {
-		c.enqueueFetch(key, nil, f)
-	}
-	if cached {
+	if item, cached, err := c.tryCache(req); cached {
 		atomic.AddUint64(&c.hits, 1)
-		// fresh or stale
 		return item, err
 	}
 
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := c.checkRequest(ctx); err != nil {
 			return nil, err
 		}
-		if atomic.LoadUint32(&c.closed) != 0 {
-			return nil, ErrClosed
+		call, owner := c.beginFetch(req.key)
+		if owner {
+			return c.runFetch(ctx, req, call)
 		}
-
-		c.fetchLock.Lock()
-		call, fetching := c.fetching[key]
-		if !fetching {
-			call = &fetchCall{done: make(chan struct{})}
-			c.fetching[key] = call
-			c.fetchLock.Unlock()
-			defer c.endFetch(key, call)
-
-			// A previous fetch may have populated the cache after our initial miss.
-			item, cached, err, refresh = c.tryCache(&lookup, nil, call)
-			if refresh {
-				c.enqueueFetch(key, nil, f)
-			}
-			if cached {
-				return item, err
-			}
-
-			return c.runFetch(call, ctx, func() (interface{}, *Item, error) {
-				return c.cacheItemContext(ctx, key, f)
-			})
-		}
-		c.fetchLock.Unlock()
 
 		select {
 		case <-call.done:
@@ -494,31 +413,50 @@ func (c *Cache) FetchContext(ctx context.Context, key string, f ContextFetcher) 
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		if err := ctx.Err(); err != nil {
+		if err := c.checkRequest(ctx); err != nil {
 			return nil, err
 		}
-		if atomic.LoadUint32(&c.closed) != 0 {
-			return nil, ErrClosed
-		}
 
-		item, cached, err, refresh = c.tryCache(&lookup, call, nil)
-		if refresh {
-			c.enqueueFetch(key, nil, f)
+		// A zero TTL limits later lookups, not callers already waiting.
+		if call.entry != nil && call.entry.ttl == 0 {
+			return call.item, call.err
 		}
-		if cached {
+		if item, cached, err := c.tryCache(req); cached {
 			return item, err
+		}
+		// Eviction can hide a still-fresh result from the cache lookup.
+		if call.entry != nil && !call.entry.Expired() {
+			return call.item, call.err
 		}
 	}
 }
 
-func (c *Cache) runFetch(call *fetchCall, ctx context.Context, fetch func() (interface{}, *Item, error)) (interface{}, error) {
+func (c *Cache) beginFetch(key string) (call *fetchCall, owner bool) {
+	c.fetchLock.Lock()
+	defer c.fetchLock.Unlock()
+	call = c.fetching[key]
+	if call != nil {
+		return call, false
+	}
+	call = &fetchCall{done: make(chan struct{})}
+	c.fetching[key] = call
+	return call, true
+}
+
+func (c *Cache) runFetch(ctx context.Context, req fetchReq, call *fetchCall) (interface{}, error) {
+	defer c.endFetch(req.key, call)
+
+	// Another caller may have populated the cache before we took ownership.
+	if item, cached, err := c.tryCache(req); cached {
+		return item, err
+	}
 	if err := c.acquireFetch(ctx); err != nil {
 		return nil, err
 	}
 	defer func() { <-c.fetchLimiter }()
 
 	atomic.AddUint64(&c.newFetches, 1)
-	call.item, call.entry, call.err = fetch()
+	call.item, call.entry, call.err = c.cacheItem(ctx, req)
 	if call.err != nil {
 		atomic.AddUint64(&c.fetchErrors, 1)
 	}
@@ -536,145 +474,85 @@ func (c *Cache) acquireFetch(ctx context.Context) error {
 	}
 }
 
-// tryCache reports the value, whether it can be served, its error, and whether
-// a stale positive hit needs a background refresh. Only the owner passes
-// starting, during its recheck before fetching.
-func (c *Cache) tryCache(lookup *cacheLookup, completed, starting *fetchCall) (interface{}, bool, error, bool) {
-	key := lookup.key
-	// A retry may join another flight before it can fetch. Keep ignoring
-	// the same negative even if that flight only rechecks the cache.
-	if completed != nil && completed.entry == nil && completed.priorNegative != nil {
-		lookup.skipNegative = completed.priorNegative
-	}
-
-	// A zero TTL expires the cache entry, not the result of the fetch
-	// this caller already joined.
-	if completed != nil && completed.entry != nil && completed.entry.ttl == 0 {
-		return completed.item, true, completed.err, false
-	}
-
+func (c *Cache) tryCache(req fetchReq) (interface{}, bool, error) {
 	for {
-		if item := c.posCache.Get(key); item != nil {
+		if item := c.posCache.Get(req.key); item != nil {
 			if !item.Expired() {
-				return item.Value(), true, nil, false
+				return item.Value(), true, nil
 			}
 			if c.useStale(item) {
 				atomic.AddUint64(&c.staleHits, 1)
-				return item.Value(), true, nil, true
-			}
-			// Backend failures leave the old positive in place. Only fall through
-			// for a shareable error; cancellation must not expose an older failure.
-			if completed == nil || completed.entry == nil || completed.err == nil {
-				if starting != nil {
-					starting.priorNegative = c.negCache.peek(key)
-				}
-				return nil, false, nil, false
+				c.enqueueFetch(req)
+				return item.Value(), true, nil
 			}
 		}
 
-		item := c.negCache.Get(key)
+		item := c.negCache.Get(req.key)
 		if item == nil {
-			break
-		}
-		// Eviction of the positive must not revive the old error for waiters
-		// or for the waiter that takes ownership of the retry.
-		if item == lookup.skipNegative {
-			if starting != nil {
-				starting.priorNegative = item
-			}
-			return nil, false, nil, false
+			return nil, false, nil
 		}
 		if item.Expired() {
-			removed := c.negCache.deleteIf(key, item)
+			removed := c.negCache.deleteIf(req.key, item)
 			if !removed || !c.negStale {
-				// A refresh may have updated either cache. If both miss, a
-				// waiter can still use its completed fetch while it is fresh.
+				// A refresh may have updated either cache.
 				continue
 			}
 		}
 		ne := item.Value().(*negCacheEntry)
 		atomic.AddUint64(&c.negativeHits, 1)
-		return ne.x, true, ne.err, false
+		return ne.x, true, ne.err
 	}
-
-	// Eviction can hide a fresh result, but another caller may also have
-	// removed an expired negative entry. Only share the former.
-	if completed != nil && completed.entry != nil && !completed.entry.Expired() {
-		return completed.item, true, completed.err, false
-	}
-	return nil, false, nil, false
 }
 
 // enqueueFetch puts a fetch request in the queue.
 // It does nothing if the request is already in the queue, or if the queue is full.
-func (c *Cache) enqueueFetch(key string, f Fetcher, fctx ContextFetcher) {
+func (c *Cache) enqueueFetch(req fetchReq) {
 	c.queuedLock.Lock()
+	defer c.queuedLock.Unlock()
 	select {
 	case <-c.done:
-		c.queuedLock.Unlock()
 		return
 	default:
 	}
-	_, ok := c.queued[key]
-	if !ok {
-		select {
-		case c.fetchQueue <- fetchReq{key: key, f: f, fctx: fctx}:
-			c.queued[key] = struct{}{}
-			atomic.AddUint64(&c.refreshQueued, 1)
-		default:
-			// drop request on full queue instead of blocking
-			atomic.AddUint64(&c.refreshDropped, 1)
-		}
+	if _, ok := c.queued[req.key]; ok {
+		return
 	}
-	c.queuedLock.Unlock()
+	select {
+	case c.fetchQueue <- req:
+		c.queued[req.key] = struct{}{}
+		atomic.AddUint64(&c.refreshQueued, 1)
+	default:
+		atomic.AddUint64(&c.refreshDropped, 1)
+	}
 }
 
-// staleFetcher grabs a fetch request from the chan and executes it.
-// Requests are guaranteed to be unique in the queue (using "queued" map): no need to protect
-// against multiple concurrent fetches, no need to use cache locking.
+// Background refreshes are deduplicated separately from foreground fetches.
 func (c *Cache) staleFetcher() {
 	defer c.workers.Done()
 	for {
 		select {
-		case fr := <-c.fetchQueue:
-			// fetch it
+		case req := <-c.fetchQueue:
 			atomic.AddUint64(&c.staleFetches, 1)
-			var err error
-			if fr.fctx != nil {
-				_, _, err = c.cacheItemContext(context.Background(), fr.key, fr.fctx)
-			} else {
-				_, _, err = c.cacheItem(fr.key, fr.f)
-			}
+			_, _, err := c.cacheItem(context.Background(), req)
 			if err != nil {
 				atomic.AddUint64(&c.refreshErrors, 1)
 			}
-			c.endQueuing(fr.key)
+			c.endQueuing(req.key)
 		case <-c.done:
 			return
 		}
 	}
 }
 
-// cacheItem fetches an object using the supplied closure and stores it
-// in cache using the supplied key. Depending on the error and validity returned by
-// the closure, the entry will end in either the positive or the negative cache.
-// if error not nil, store in negative cache (but keep positive entry);
-// else if validity is false, store in negative cache and delete positive entry;
-// else (error nil and validity true) store in positive cache and remove neg entry
-func (c *Cache) cacheItem(key string, f Fetcher) (interface{}, *Item, error) {
-	item, valid, err := f()
-	return item, c.storeFetchedItem(key, item, valid, err), err
-}
-
-func (c *Cache) cacheItemContext(ctx context.Context, key string, f ContextFetcher) (interface{}, *Item, error) {
-	item, valid, err := f(ctx)
+func (c *Cache) cacheItem(ctx context.Context, req fetchReq) (interface{}, *Item, error) {
+	item, valid, err := req.invoke(ctx)
 
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil && (errors.Is(err, ctxErr) || errors.Is(err, context.Cause(ctx))) {
 			return item, nil, err
 		}
 	}
-	return item, c.storeFetchedItem(key, item, valid, err), err
+	return item, c.storeFetchedItem(req.key, item, valid, err), err
 }
 
 func (c *Cache) storeFetchedItem(key string, item interface{}, valid bool, err error) *Item {

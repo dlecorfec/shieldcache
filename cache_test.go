@@ -959,9 +959,9 @@ func TestOwnerRechecksAfterConcurrentRefresh(t *testing.T) {
 				c.negCache.Set("key", &negCacheEntry{x: "expired"}, -time.Second)
 				close(pos.resume)
 				<-neg.missObserved
-				c.enqueueFetch("key", func() (interface{}, bool, error) {
+				c.enqueueFetch(fetchReq{key: "key", f: func() (interface{}, bool, error) {
 					return "refreshed", tt.valid, nil
-				}, nil)
+				}})
 				synctest.Wait()
 				close(neg.resume)
 				synctest.Wait()
@@ -1350,42 +1350,53 @@ func TestFetchContextCancelsWaitingForFetchLimiter(t *testing.T) {
 	}
 }
 
+func TestRejectedStalePositiveUsesNegativeCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := New(WithTTL(0), WithStale(false), WithNegTTL(time.Second), WithNegStale(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if _, err := c.Fetch("key", func() (interface{}, bool, error) {
+			return "old", true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		failure := errors.New("backend failure")
+		if _, err := c.Fetch("key", func() (interface{}, bool, error) {
+			return "partial", false, failure
+		}); err != failure {
+			t.Fatalf("expected backend failure, got %v", err)
+		}
+
+		retry := func() (interface{}, bool, error) { return "recovered", true, nil }
+		if value, err := c.Fetch("key", retry); value != "partial" || err != failure {
+			t.Fatalf("got (%v, %v), want the cached failure", value, err)
+		}
+		time.Sleep(2 * time.Second)
+		if value, err := c.Fetch("key", retry); value != "partial" || err != failure {
+			t.Fatalf("after expiry got (%v, %v), want one stale negative hit", value, err)
+		}
+		if value, err := c.Fetch("key", retry); value != "recovered" || err != nil {
+			t.Fatalf("after consuming the stale error got (%v, %v), want (recovered, nil)", value, err)
+		}
+		if stats := c.Stats(); stats.NegativeHits != 2 || stats.RefreshQueued != 0 {
+			t.Fatalf("expected two negative hits and no refresh, got %+v", stats)
+		}
+	})
+}
+
 func TestWaiterRetriesAfterLeaderCancellation(t *testing.T) {
 	cause := errors.New("leader stopped")
-	priorErr := errors.New("earlier backend failure")
 	noNegativeCache := []Option{WithNegSize(0)}
-	onePositive := []Option{WithStale(false), WithSize(1)}
 	tests := []struct {
 		name     string
 		deadline bool
 		fetchErr func(context.Context) error
 		opts     []Option
-		priorErr error
-		evict    bool
-		replace  bool
 	}{
 		{name: "context error", fetchErr: context.Context.Err},
-		{
-			name:     "prior error with rejected stale positive",
-			fetchErr: context.Context.Err,
-			opts:     onePositive,
-			priorErr: priorErr,
-		},
-		{
-			name:     "prior error after positive eviction",
-			fetchErr: context.Context.Err,
-			opts:     onePositive,
-			priorErr: priorErr,
-			evict:    true,
-		},
-		{
-			name:     "replacement error after positive eviction",
-			fetchErr: context.Cause,
-			opts:     onePositive,
-			priorErr: priorErr,
-			evict:    true,
-			replace:  true,
-		},
 		{name: "cancel cause", fetchErr: context.Cause},
 		{name: "cancel cause uncached", fetchErr: context.Cause, opts: noNegativeCache},
 		{name: "deadline cause", deadline: true, fetchErr: context.Cause},
@@ -1403,11 +1414,6 @@ func TestWaiterRetriesAfterLeaderCancellation(t *testing.T) {
 						t.Fatal(err)
 					}
 					defer c.Close()
-
-					if tt.priorErr != nil {
-						c.posCache.Set("key", "stale", -time.Second)
-						c.negCache.Set("key", &negCacheEntry{x: "old result", err: tt.priorErr}, time.Minute)
-					}
 
 					ctx, cancel := context.WithCancelCause(context.Background())
 					defer cancel(nil)
@@ -1437,13 +1443,6 @@ func TestWaiterRetriesAfterLeaderCancellation(t *testing.T) {
 						if calls != 0 {
 							t.Error("waiter fetched before the leader was canceled")
 						}
-						if tt.evict {
-							c.posCache.Set("other", "other", time.Minute)
-						}
-						if tt.replace {
-							// A refresh can report the same error in a new entry.
-							c.negCache.Set("key", &negCacheEntry{x: "new result", err: tt.priorErr}, time.Minute)
-						}
 						if !tt.deadline {
 							cancel(cause)
 						}
@@ -1455,12 +1454,6 @@ func TestWaiterRetriesAfterLeaderCancellation(t *testing.T) {
 					if leaderValue != "partial" || err != fetchErr || fetchErr == nil {
 						t.Fatalf("leader got (%v, %v), want (partial, %v)", leaderValue, err, fetchErr)
 					}
-					if tt.replace {
-						if calls != 0 || waiterValue != "new result" || waiterErr != tt.priorErr {
-							t.Fatalf("waiter got (%v, %v) in %d calls, want the replacement without retrying", waiterValue, waiterErr, calls)
-						}
-						return
-					}
 					if calls != 1 || waiterValue != "retry" || waiterErr != nil {
 						t.Fatalf("waiter got (%v, %v) in %d calls, want (retry, nil) in one call", waiterValue, waiterErr, calls)
 					}
@@ -1470,58 +1463,59 @@ func TestWaiterRetriesAfterLeaderCancellation(t *testing.T) {
 	}
 }
 
-func TestWaiterSkipsPriorErrorAcrossCacheOnlyFlight(t *testing.T) {
+func TestWaitersShareRetryErrorAfterLeaderCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c, err := New(WithStale(false), WithSize(1))
+		var pauseOne atomic.Bool
+		resume := make(chan struct{})
+		c, err := New(WithTTL(time.Second), WithStaleValidator(func(interface{}, time.Duration) bool {
+			if pauseOne.Swap(false) {
+				<-resume
+			}
+			return false
+		}))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer c.Close()
-		priorErr := errors.New("earlier backend failure")
-		c.posCache.Set("key", "stale", -time.Second)
-		c.negCache.Set("key", &negCacheEntry{err: priorErr}, time.Minute)
+		if _, err := c.Fetch("key", func() (interface{}, bool, error) {
+			return "old", true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Second)
 
-		// After the leader's two lookups and the waiter's first, pause an
-		// independent caller that saw the stale positive before eviction.
-		otherMiss := newBlockingGetStore(c.posCache, "key", 4)
-		c.posCache = otherMiss
-		// The inner store pauses the waiter, so the other caller reaches
-		// the outer store first, while it owns the next flight.
-		waiterCheck := newBlockingGetStore(c.negCache, "key", 1)
-		otherCheck := newBlockingGetStore(waiterCheck, "key", 1)
-		c.negCache = otherCheck
-
+		failure := errors.New("retry failed")
+		var retries atomic.Int32
+		retry := func() (interface{}, bool, error) {
+			retries.Add(1)
+			return "partial", false, failure
+		}
+		check := func(value interface{}, err error) {
+			if value != "partial" || err != failure {
+				t.Errorf("waiter got (%v, %v), want the retry's failure", value, err)
+			}
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		var value interface{}
-		var waiterErr, otherErr error
+		var waiters sync.WaitGroup
 		_, err = c.FetchContext(ctx, "key", func(ctx context.Context) (interface{}, bool, error) {
-			go func() {
-				value, waiterErr = c.Fetch("key", func() (interface{}, bool, error) {
-					return "retry", true, nil
-				})
-			}()
+			waiters.Go(func() { check(c.Fetch("key", retry)) })
+			waiters.Go(func() {
+				check(c.FetchContext(context.Background(), "key", func(context.Context) (interface{}, bool, error) {
+					return retry()
+				}))
+			})
 			synctest.Wait()
-			go func() {
-				_, otherErr = c.Fetch("key", func() (interface{}, bool, error) {
-					return "unexpected fetch", true, nil
-				})
-			}()
-			<-otherMiss.missObserved
-			c.posCache.Set("other", "other", time.Minute)
+			// Delay one waiter until the other has finished and cached its failure.
+			pauseOne.Store(true)
 			cancel()
 			return nil, false, ctx.Err()
 		})
-		<-waiterCheck.missObserved
-		close(otherMiss.resume)
-		<-otherCheck.missObserved
-		close(waiterCheck.resume)
 		synctest.Wait()
-		close(otherCheck.resume)
-		synctest.Wait()
-
-		if err != context.Canceled || otherErr != priorErr || waiterErr != nil || value != "retry" {
-			t.Fatalf("leader error %v, independent error %v, waiter got (%v, %v)", err, otherErr, value, waiterErr)
+		close(resume)
+		waiters.Wait()
+		if err != context.Canceled || retries.Load() != 1 || c.Stats().NegativeHits != 1 {
+			t.Fatalf("leader error %v, retries %d, negative hits %d", err, retries.Load(), c.Stats().NegativeHits)
 		}
 	})
 }
@@ -1744,7 +1738,7 @@ func TestCacheQueueDrop(t *testing.T) {
 func TestBackendFail(t *testing.T) {
 	var nfetch FetchNum
 	var mu sync.RWMutex
-	c, err := New(WithSize(10), WithTTL(1*time.Second), WithNegSize(3), WithNegTTL(1*time.Second), WithStaleFetchers(3),
+	c, err := New(WithSize(10), WithTTL(1*time.Second), WithNegSize(3), WithNegTTL(time.Minute), WithStaleFetchers(3),
 		WithStaleQueueSize(1))
 	if err != nil {
 		t.Fatalf("failed creating cache: %v", err)
@@ -1790,6 +1784,7 @@ func TestBackendFail(t *testing.T) {
 		t.Errorf("got \"%s\", expected \"baz\"", s)
 	}
 	time.Sleep(1100 * time.Millisecond)
+	// The allowed stale value still wins over the fresh error from the failed refresh.
 	s, err = fetchtest("foo", "flush")
 	if s != "baz" {
 		t.Errorf("got \"%s\", expected \"baz\"", s)

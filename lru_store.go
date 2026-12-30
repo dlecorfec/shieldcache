@@ -9,7 +9,6 @@ import (
 
 type lruStore interface {
 	Get(key string) *Item
-	peek(key string) *Item
 	Set(key string, value interface{}, ttl time.Duration)
 	setEntry(key string, value interface{}, ttl time.Duration) *Item
 	Delete(key string)
@@ -53,10 +52,6 @@ func newShardedLRUStore(maxSize int64, itemsToPrune uint32, shardCount int) *sha
 
 func (s *shardedLRUStore) Get(key string) *Item {
 	return s.shard(key).Get(key)
-}
-
-func (s *shardedLRUStore) peek(key string) *Item {
-	return s.shard(key).peek(key)
 }
 
 func (s *shardedLRUStore) Set(key string, value interface{}, ttl time.Duration) {

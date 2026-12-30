@@ -83,16 +83,6 @@ func (c *LRUCache) Get(key string) *Item {
 	return node.item
 }
 
-// peek returns the current entry without changing its eviction order.
-func (c *LRUCache) peek(key string) *Item {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if node := c.items[key]; node != nil {
-		return node.item
-	}
-	return nil
-}
-
 // Set stores an item in the cache with the given TTL
 func (c *LRUCache) Set(key string, value interface{}, ttl time.Duration) {
 	c.setEntry(key, value, ttl)

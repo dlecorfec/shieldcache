@@ -85,8 +85,19 @@ Use `CloseContext` when shutdown must obey a context deadline.
 
 ## Fetch Semantics
 
-`Fetch` and `FetchContext` both receive a cache key and a fetcher closure. The
-fetcher returns three values:
+`Fetch` and `FetchContext` use the same lookup order for every caller:
+
+1. **Positive cache:** Return a fresh value or an allowed stale value. Serving
+   a stale value also requests a background refresh.
+2. **Negative cache:** If the positive value is missing or rejected, return
+   any eligible cached error or invalid value.
+3. **Miss:** Join the foreground fetch for this key or start one if none is
+   running.
+4. **Cancellation:** Canceling a wait affects only that caller. If the fetch
+   itself is canceled, existing entries stay intact and waiters start again
+   at step 1.
+
+The fetcher returns three values:
 
 | Return value | Meaning |
 | --- | --- |
@@ -98,7 +109,7 @@ The result is handled as follows:
 
 | Fetcher result | Cache behavior |
 | --- | --- |
-| `err != nil` | Store the result in the negative cache and keep any previous positive value. |
+| Backend error (`err != nil`) | Store the result in the negative cache and keep any previous positive value. |
 | `err == nil && valid == false` | Store the result in the negative cache and delete any previous positive value. |
 | `err == nil && valid == true` | Store the result in the positive cache and delete any previous negative value. |
 
@@ -121,11 +132,8 @@ item, err := cache.FetchContext(ctx, key, func(ctx context.Context) (interface{}
 ```
 
 When the caller's context is canceled or expires, fetcher errors that match
-`ctx.Err()` or `context.Cause(ctx)` via `errors.Is` are returned only to that
-caller. They are not cached or shared. If the stale policy rejects a previous
-positive value, waiting callers coordinate a retry rather than returning an
-error cached before the canceled fetch, even if the positive value is evicted
-while they wait. A newer cached result can still satisfy those callers.
+`ctx.Err()` or `context.Cause(ctx)` via `errors.Is` are neither cached nor
+shared. Unrelated backend errors follow the normal caching rules.
 
 For typed results, use the package-level generic helpers. They use the same
 cache coordination and stale/negative-cache behavior without requiring a type
@@ -151,11 +159,9 @@ positive results or `WithNegTTL(0)` for negative results, callers already
 waiting on that fetch share its result directly. Later requests treat the entry
 as expired and follow the configured stale policy.
 
-For nonzero TTLs, waiting callers recheck the cache when the fetch finishes.
-If the entry was evicted or the cache has zero capacity, they can still share
-the result while it is fresh. If the stale policy rejects an expired entry,
-callers coordinate a new foreground fetch instead of returning the expired
-result or queuing a background refresh.
+For nonzero TTLs, waiters recheck both caches in the usual order. On a miss,
+they can still use the result of the fetch they joined while it is fresh,
+even if it was evicted or the cache has zero capacity.
 
 ### Positive Cache And Stale Values
 
@@ -163,7 +169,7 @@ Positive entries use `WithTTL`. When a positive entry expires, `Fetch` can retur
 the stale value immediately and queue a background refresh.
 
 Stale positive entries are served by default. Use `WithStale(false)` to disable
-stale serving globally, or `WithStaleValidator` to decide based on the stale age:
+stale positive values, or `WithStaleValidator` to decide based on the stale age:
 
 ```go
 cache, err := shieldcache.New(
@@ -174,8 +180,9 @@ cache, err := shieldcache.New(
 )
 ```
 
-If a refresh fails, the previous positive value remains in the cache and may
-continue to be served stale according to the stale policy.
+If a refresh fails, the previous positive value and the cached error can
+coexist. The positive value wins while the stale policy allows it. Once the
+policy rejects it, a fresh cached error prevents another backend call.
 
 ### Negative Cache
 
@@ -241,7 +248,7 @@ already uses.
 | Field | Meaning |
 | --- | --- |
 | `Requests` | Calls to `Fetch` or `FetchContext` accepted by the cache. |
-| `Hits` | Requests served from the positive or negative cache. |
+| `Hits` | Requests served by the initial cache lookup. |
 | `Misses` | `Requests - Hits`. |
 | `NewFetches` | Foreground fetches for cache misses. |
 | `RefreshFetches` | Background refresh fetches for expired positive entries. |
