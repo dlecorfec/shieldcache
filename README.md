@@ -143,13 +143,16 @@ their own type parameters.
 
 ### Cache Locking
 
-Only one foreground fetch runs per key at a time. Waiting callers recheck the
-cache when it finishes. If the entry was evicted or the cache has zero capacity,
-they can still share the fetch result while it is fresh.
+Only one foreground fetch runs per key at a time. With `WithTTL(0)` for
+positive results or `WithNegTTL(0)` for negative results, callers already
+waiting on that fetch share its result directly. Later requests treat the entry
+as expired and follow the configured stale policy.
 
-Expired entries must pass the stale policy. If the policy rejects an entry,
-waiting callers coordinate a new foreground fetch instead of returning the
-expired result or queuing a background refresh.
+For nonzero TTLs, waiting callers recheck the cache when the fetch finishes.
+If the entry was evicted or the cache has zero capacity, they can still share
+the result while it is fresh. If the stale policy rejects an expired entry,
+callers coordinate a new foreground fetch instead of returning the expired
+result or queuing a background refresh.
 
 ### Positive Cache And Stale Values
 

@@ -19,7 +19,7 @@ func (i *Item) Value() interface{} {
 
 // Expired returns true if the item has expired
 func (i *Item) Expired() bool {
-	return time.Now().After(i.expiration)
+	return i.ttl == 0 || time.Now().After(i.expiration)
 }
 
 // TTL returns the remaining time to live

@@ -359,6 +359,7 @@ func (c *Cache) validateOptions() error {
 // corresponding to the cache key.
 //
 // Entries are first looked up in the positive cache, then negative, then fetched.
+// Callers already waiting on a fetch share its result even when its TTL is zero.
 //
 // Serving a stale positive entry schedules an asynchronous refresh. If the
 // stale entry is rejected, callers coordinate a foreground fetch instead.
@@ -530,6 +531,12 @@ func (c *Cache) acquireFetch(ctx context.Context) error {
 // tryCache reports the value, whether it can be served, its error, and whether
 // a stale positive hit needs a background refresh.
 func (c *Cache) tryCache(key string, completed *fetchCall) (interface{}, bool, error, bool) {
+	// A zero TTL expires the cache entry, not the result of the fetch
+	// this caller already joined.
+	if completed != nil && completed.entry != nil && completed.entry.ttl == 0 {
+		return completed.item, true, completed.err, false
+	}
+
 	if item := c.posCache.Get(key); item != nil {
 		if !item.Expired() {
 			return item.Value(), true, nil, false

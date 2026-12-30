@@ -669,6 +669,65 @@ func (s *blockingGetStore) Get(key string) *Item {
 	return item
 }
 
+func TestZeroTTLResultSharedOnlyWithWaiters(t *testing.T) {
+	tests := []struct {
+		name  string
+		opts  []Option
+		valid bool
+		err   error
+	}{
+		{name: "success", opts: []Option{WithTTL(0), WithStale(false)}, valid: true},
+		{name: "failure", opts: []Option{WithNegTTL(0)}, err: errors.New("backend failure")},
+		{name: "invalid", opts: []Option{WithNegTTL(0)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, err := New(tt.opts...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+
+				release := make(chan struct{})
+				var calls atomic.Int32
+				backend := func() (interface{}, bool, error) {
+					calls.Add(1)
+					<-release
+					return "shared", tt.valid, tt.err
+				}
+				check := func(value interface{}, err error) {
+					if value != "shared" || err != tt.err {
+						t.Errorf("got (%v, %v), want (shared, %v)", value, err, tt.err)
+					}
+				}
+				var wg sync.WaitGroup
+				for range 4 {
+					wg.Go(func() { check(c.Fetch("key", backend)) })
+					wg.Go(func() {
+						check(c.FetchContext(context.Background(), "key", func(context.Context) (interface{}, bool, error) {
+							return backend()
+						}))
+					})
+				}
+				synctest.Wait()
+				close(release)
+				wg.Wait()
+				if got := calls.Load(); got != 1 {
+					t.Fatalf("backend called %d times for one batch, want 1", got)
+				}
+
+				value, err := c.Fetch("key", func() (interface{}, bool, error) {
+					return "next", true, nil
+				})
+				if value != "next" || err != nil {
+					t.Fatalf("later request got (%v, %v), want (next, nil)", value, err)
+				}
+			})
+		})
+	}
+}
+
 func TestWaiterRetriesAfterExpiry(t *testing.T) {
 	rejectStale := WithStaleValidator(func(interface{}, time.Duration) bool { return false })
 	tests := []struct {
