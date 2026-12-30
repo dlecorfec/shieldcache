@@ -85,8 +85,19 @@ Use `CloseContext` when shutdown must obey a context deadline.
 
 ## Fetch Semantics
 
-`Fetch` and `FetchContext` both receive a cache key and a fetcher closure. The
-fetcher returns three values:
+`Fetch` and `FetchContext` use the same lookup order for every caller:
+
+1. **Positive cache:** Return a fresh value or an allowed stale value. Serving
+   a stale value also requests a background refresh.
+2. **Negative cache:** If the positive value is missing or rejected, return
+   any eligible cached error or invalid value.
+3. **Miss:** Join the foreground fetch for this key or start one if none is
+   running.
+4. **Cancellation:** Canceling a wait affects only that caller. If the fetch
+   itself is canceled, existing entries stay intact and waiters start again
+   at step 1.
+
+The fetcher returns three values:
 
 | Return value | Meaning |
 | --- | --- |
@@ -98,7 +109,7 @@ The result is handled as follows:
 
 | Fetcher result | Cache behavior |
 | --- | --- |
-| `err != nil` | Store the result in the negative cache and keep any previous positive value. |
+| Backend error (`err != nil`) | Store the result in the negative cache and keep any previous positive value. |
 | `err == nil && valid == false` | Store the result in the negative cache and delete any previous positive value. |
 | `err == nil && valid == true` | Store the result in the positive cache and delete any previous negative value. |
 
@@ -120,8 +131,9 @@ item, err := cache.FetchContext(ctx, key, func(ctx context.Context) (interface{}
 })
 ```
 
-Errors caused by the caller context being canceled or expired are not stored in
-the negative cache.
+When the caller's context is canceled or expires, fetcher errors that match
+`ctx.Err()` or `context.Cause(ctx)` via `errors.Is` are neither cached nor
+shared. Unrelated backend errors follow the normal caching rules.
 
 For typed results, use the package-level generic helpers. They use the same
 cache coordination and stale/negative-cache behavior without requiring a type
@@ -142,11 +154,14 @@ their own type parameters.
 
 ### Cache Locking
 
-Only one goroutine fetches a missing key at a time. Other goroutines requesting
-the same key wait for that fetch to finish, then read the cached result.
+Only one foreground fetch runs per key at a time. With `WithTTL(0)` for
+positive results or `WithNegTTL(0)` for negative results, callers already
+waiting on that fetch share its result directly. Later requests treat the entry
+as expired and follow the configured stale policy.
 
-If a cache is too small to retain the fetched value, waiting callers may fall
-back to their own fetch after the first fetch completes.
+For nonzero TTLs, waiters recheck both caches in the usual order. On a miss,
+they can still use the result of the fetch they joined while it is fresh,
+even if it was evicted or the cache has zero capacity.
 
 ### Positive Cache And Stale Values
 
@@ -154,7 +169,7 @@ Positive entries use `WithTTL`. When a positive entry expires, `Fetch` can retur
 the stale value immediately and queue a background refresh.
 
 Stale positive entries are served by default. Use `WithStale(false)` to disable
-stale serving globally, or `WithStaleValidator` to decide based on the stale age:
+stale positive values, or `WithStaleValidator` to decide based on the stale age:
 
 ```go
 cache, err := shieldcache.New(
@@ -165,8 +180,9 @@ cache, err := shieldcache.New(
 )
 ```
 
-If a refresh fails, the previous positive value remains in the cache and may
-continue to be served stale according to the stale policy.
+If a refresh fails, the previous positive value and the cached error can
+coexist. The positive value wins while the stale policy allows it. Once the
+policy rejects it, a fresh cached error prevents another backend call.
 
 ### Negative Cache
 
@@ -176,9 +192,10 @@ missing objects, or temporarily invalid objects.
 
 Use `WithNegSize`, `WithNegPruneSize`, and `WithNegTTL` to configure it.
 
-Expired negative entries are treated as misses by default. Use
-`WithNegStale(true)` to serve an expired negative entry once before removing it,
-so the following request refetches.
+By default, the cache discards expired negative entries. It rechecks both
+caches before fetching, including when another caller has already removed or
+replaced the entry. With `WithNegStale(true)`, only the caller that removes
+the expired entry can serve it once.
 
 ### Fetch Concurrency Limits
 
@@ -231,7 +248,7 @@ already uses.
 | Field | Meaning |
 | --- | --- |
 | `Requests` | Calls to `Fetch` or `FetchContext` accepted by the cache. |
-| `Hits` | Requests served from the positive or negative cache. |
+| `Hits` | Requests served by the initial cache lookup. |
 | `Misses` | `Requests - Hits`. |
 | `NewFetches` | Foreground fetches for cache misses. |
 | `RefreshFetches` | Background refresh fetches for expired positive entries. |
@@ -279,6 +296,10 @@ foo, ok := cache.GetValue("foo:123")
 
 Use `GenericLRUCache[K, V]` when you want a simple typed LRU cache and do not
 need the higher-level `Fetch` behavior.
+
+Both LRUs return stored items from `Get` even if they have expired. Check
+`item.Expired()` for freshness. A zero TTL expires immediately, even at the
+insertion timestamp.
 
 For large structs, prefer storing pointers:
 

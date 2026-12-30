@@ -10,7 +10,9 @@ import (
 type lruStore interface {
 	Get(key string) *Item
 	Set(key string, value interface{}, ttl time.Duration)
+	setEntry(key string, value interface{}, ttl time.Duration) *Item
 	Delete(key string)
+	deleteIf(key string, expected *Item) bool
 	Size() int64
 }
 
@@ -53,23 +55,35 @@ func (s *shardedLRUStore) Get(key string) *Item {
 }
 
 func (s *shardedLRUStore) Set(key string, value interface{}, ttl time.Duration) {
+	s.setEntry(key, value, ttl)
+}
+
+func (s *shardedLRUStore) setEntry(key string, value interface{}, ttl time.Duration) *Item {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	shard := s.shard(key)
-	if shard.setNoPrune(key, value, ttl) {
+	item, added := shard.setNoPrune(key, value, ttl)
+	if added {
 		atomic.AddInt64(&s.total, 1)
 		s.pruneOverCapacity(shard)
 	}
+	return item
 }
 
 func (s *shardedLRUStore) Delete(key string) {
+	s.deleteIf(key, nil)
+}
+
+func (s *shardedLRUStore) deleteIf(key string, expected *Item) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.shard(key).delete(key) {
-		atomic.AddInt64(&s.total, -1)
+	if !s.shard(key).deleteIf(key, expected) {
+		return false
 	}
+	atomic.AddInt64(&s.total, -1)
+	return true
 }
 
 func (s *shardedLRUStore) Size() int64 {

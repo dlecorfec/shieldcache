@@ -17,13 +17,12 @@ func (i *GenericItem[T]) Value() T {
 	return i.value
 }
 
-// Expired returns true if the item has expired
+// Expired reports whether the item has expired. A zero TTL expires immediately.
 func (i *GenericItem[T]) Expired() bool {
-	return time.Now().After(i.expiration)
+	return itemExpired(i.ttl, i.expiration)
 }
 
-// TTL returns the remaining time to live
-// Returns negative value if expired
+// TTL returns the time until expiration. Use Expired to check freshness.
 func (i *GenericItem[T]) TTL() time.Duration {
 	return time.Until(i.expiration)
 }

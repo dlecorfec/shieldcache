@@ -17,13 +17,16 @@ func (i *Item) Value() interface{} {
 	return i.value
 }
 
-// Expired returns true if the item has expired
+// Expired reports whether the item has expired. A zero TTL expires immediately.
 func (i *Item) Expired() bool {
-	return time.Now().After(i.expiration)
+	return itemExpired(i.ttl, i.expiration)
 }
 
-// TTL returns the remaining time to live
-// Returns negative value if expired
+func itemExpired(ttl time.Duration, expiration time.Time) bool {
+	return ttl == 0 || time.Now().After(expiration)
+}
+
+// TTL returns the time until expiration. Use Expired to check freshness.
 func (i *Item) TTL() time.Duration {
 	return time.Until(i.expiration)
 }
@@ -82,12 +85,18 @@ func (c *LRUCache) Get(key string) *Item {
 
 // Set stores an item in the cache with the given TTL
 func (c *LRUCache) Set(key string, value interface{}, ttl time.Duration) {
-	if c.setNoPrune(key, value, ttl) {
-		c.pruneOverCapacity()
-	}
+	c.setEntry(key, value, ttl)
 }
 
-func (c *LRUCache) setNoPrune(key string, value interface{}, ttl time.Duration) bool {
+func (c *LRUCache) setEntry(key string, value interface{}, ttl time.Duration) *Item {
+	item, added := c.setNoPrune(key, value, ttl)
+	if added {
+		c.pruneOverCapacity()
+	}
+	return item
+}
+
+func (c *LRUCache) setNoPrune(key string, value interface{}, ttl time.Duration) (*Item, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -102,7 +111,7 @@ func (c *LRUCache) setNoPrune(key string, value interface{}, ttl time.Duration) 
 	if node, ok := c.items[key]; ok {
 		node.item = item
 		c.moveToFront(node)
-		return false
+		return item, false
 	}
 
 	// Add new item
@@ -115,7 +124,7 @@ func (c *LRUCache) setNoPrune(key string, value interface{}, ttl time.Duration) 
 	c.addToFront(node)
 	c.size++
 
-	return true
+	return item, true
 }
 
 func (c *LRUCache) pruneOverCapacity() int64 {
@@ -129,15 +138,15 @@ func (c *LRUCache) pruneOverCapacity() int64 {
 
 // Delete removes an item from the cache
 func (c *LRUCache) Delete(key string) {
-	c.delete(key)
+	c.deleteIf(key, nil)
 }
 
-func (c *LRUCache) delete(key string) bool {
+func (c *LRUCache) deleteIf(key string, expected *Item) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	node, ok := c.items[key]
-	if !ok {
+	if !ok || (expected != nil && node.item != expected) {
 		return false
 	}
 
