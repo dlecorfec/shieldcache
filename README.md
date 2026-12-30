@@ -120,8 +120,9 @@ item, err := cache.FetchContext(ctx, key, func(ctx context.Context) (interface{}
 })
 ```
 
-Errors caused by the caller context being canceled or expired are not stored in
-the negative cache.
+When the caller's context is canceled or expires, fetcher errors that match
+`ctx.Err()` or `context.Cause(ctx)` via `errors.Is` are returned only to that
+caller. They are not cached or shared, so other callers can retry.
 
 For typed results, use the package-level generic helpers. They use the same
 cache coordination and stale/negative-cache behavior without requiring a type
@@ -142,11 +143,13 @@ their own type parameters.
 
 ### Cache Locking
 
-Only one goroutine fetches a missing key at a time. Other goroutines requesting
-the same key wait for that fetch to finish, then read the cached result.
+Only one foreground fetch runs per key at a time. Waiting callers recheck the
+cache when it finishes. If the entry was evicted or the cache has zero capacity,
+they can still share the fetch result while it is fresh.
 
-If a cache is too small to retain the fetched value, waiting callers may fall
-back to their own fetch after the first fetch completes.
+Expired entries must pass the stale policy. If the policy rejects an entry,
+waiting callers coordinate a new foreground fetch instead of returning the
+expired result or queuing a background refresh.
 
 ### Positive Cache And Stale Values
 

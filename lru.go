@@ -82,12 +82,18 @@ func (c *LRUCache) Get(key string) *Item {
 
 // Set stores an item in the cache with the given TTL
 func (c *LRUCache) Set(key string, value interface{}, ttl time.Duration) {
-	if c.setNoPrune(key, value, ttl) {
-		c.pruneOverCapacity()
-	}
+	c.setEntry(key, value, ttl)
 }
 
-func (c *LRUCache) setNoPrune(key string, value interface{}, ttl time.Duration) bool {
+func (c *LRUCache) setEntry(key string, value interface{}, ttl time.Duration) *Item {
+	item, added := c.setNoPrune(key, value, ttl)
+	if added {
+		c.pruneOverCapacity()
+	}
+	return item
+}
+
+func (c *LRUCache) setNoPrune(key string, value interface{}, ttl time.Duration) (*Item, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -102,7 +108,7 @@ func (c *LRUCache) setNoPrune(key string, value interface{}, ttl time.Duration) 
 	if node, ok := c.items[key]; ok {
 		node.item = item
 		c.moveToFront(node)
-		return false
+		return item, false
 	}
 
 	// Add new item
@@ -115,7 +121,7 @@ func (c *LRUCache) setNoPrune(key string, value interface{}, ttl time.Duration) 
 	c.addToFront(node)
 	c.size++
 
-	return true
+	return item, true
 }
 
 func (c *LRUCache) pruneOverCapacity() int64 {
@@ -129,15 +135,15 @@ func (c *LRUCache) pruneOverCapacity() int64 {
 
 // Delete removes an item from the cache
 func (c *LRUCache) Delete(key string) {
-	c.delete(key)
+	c.deleteIf(key, nil)
 }
 
-func (c *LRUCache) delete(key string) bool {
+func (c *LRUCache) deleteIf(key string, expected *Item) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	node, ok := c.items[key]
-	if !ok {
+	if !ok || (expected != nil && node.item != expected) {
 		return false
 	}
 
