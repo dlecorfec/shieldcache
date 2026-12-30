@@ -1265,8 +1265,15 @@ func TestWaiterRetriesAfterLeaderCancellation(t *testing.T) {
 		deadline bool
 		fetchErr func(context.Context) error
 		opts     []Option
+		priorErr error
 	}{
 		{name: "context error", fetchErr: context.Context.Err},
+		{
+			name:     "prior error with rejected stale positive",
+			fetchErr: context.Context.Err,
+			opts:     []Option{WithStale(false)},
+			priorErr: errors.New("earlier backend failure"),
+		},
 		{name: "cancel cause", fetchErr: context.Cause},
 		{name: "cancel cause uncached", fetchErr: context.Cause, opts: noNegativeCache},
 		{name: "deadline cause", deadline: true, fetchErr: context.Cause},
@@ -1284,6 +1291,11 @@ func TestWaiterRetriesAfterLeaderCancellation(t *testing.T) {
 						t.Fatal(err)
 					}
 					defer c.Close()
+
+					if tt.priorErr != nil {
+						c.posCache.Set("key", "stale", -time.Second)
+						c.negCache.Set("key", &negCacheEntry{x: "old result", err: tt.priorErr}, time.Minute)
+					}
 
 					ctx, cancel := context.WithCancelCause(context.Background())
 					defer cancel(nil)

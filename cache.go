@@ -545,9 +545,9 @@ func (c *Cache) tryCache(key string, completed *fetchCall) (interface{}, bool, e
 			atomic.AddUint64(&c.staleHits, 1)
 			return item.Value(), true, nil, true
 		}
-		// A failed fetch leaves the old positive in place. Its rejection
-		// must not hide the fresh error from callers waiting on that fetch.
-		if completed == nil || completed.err == nil {
+		// Backend failures leave the old positive in place. Only fall through
+		// for a shareable error; cancellation must not expose an older failure.
+		if completed == nil || completed.entry == nil || completed.err == nil {
 			return nil, false, nil, false
 		}
 	}
