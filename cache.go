@@ -392,7 +392,7 @@ func (c *Cache) Fetch(key string, f Fetcher) (interface{}, error) {
 				c.enqueueFetch(key, f, nil)
 			}
 			if cached {
-				c.endFetch(key, call, item, err, true)
+				c.endFetch(key, call, item, err, false)
 				return item, err
 			}
 
@@ -470,7 +470,7 @@ func (c *Cache) FetchContext(ctx context.Context, key string, f ContextFetcher) 
 				c.enqueueFetch(key, nil, f)
 			}
 			if cached {
-				c.endFetch(key, call, item, err, true)
+				c.endFetch(key, call, item, err, false)
 				return item, err
 			}
 

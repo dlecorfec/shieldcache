@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -436,6 +437,33 @@ func (c *observedDoneContext) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 
+func TestFetchSharesResultWhenCacheTooSmall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := New(WithSize(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		var waiterValue interface{}
+		var waiterErr error
+		value, err := c.Fetch("key", func() (interface{}, bool, error) {
+			go func() {
+				waiterValue, waiterErr = c.Fetch("key", func() (interface{}, bool, error) {
+					t.Error("waiter ran a duplicate fetch")
+					return "duplicate", true, nil
+				})
+			}()
+			synctest.Wait()
+			return "shared", true, nil
+		})
+		synctest.Wait()
+		if value != "shared" || err != nil || waiterValue != "shared" || waiterErr != nil {
+			t.Fatalf("leader got (%v, %v), waiter got (%v, %v), want (shared, nil) for both", value, err, waiterValue, waiterErr)
+		}
+	})
+}
+
 func TestFetchContextSharesResultWhenCacheTooSmall(t *testing.T) {
 	c, err := New(WithSize(0))
 	if err != nil {
@@ -504,6 +532,48 @@ func TestFetchContextSharesResultWhenCacheTooSmall(t *testing.T) {
 	if calls := secondCalls.Load(); calls != 0 {
 		t.Fatalf("second fetcher called %d times, want 0", calls)
 	}
+}
+
+func TestFetchFetcherPanicReleasesFlightAndLimiter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := New(WithSize(0), WithFetchers(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		var waiterValue interface{}
+		var waiterErr error
+		var calls int
+		func() {
+			defer func() {
+				if got := recover(); got != "fetcher panic" {
+					t.Errorf("got panic %v, want fetcher panic", got)
+				}
+			}()
+			_, _ = c.Fetch("key", func() (interface{}, bool, error) {
+				go func() {
+					waiterValue, waiterErr = c.Fetch("key", func() (interface{}, bool, error) {
+						calls++
+						return "retry", true, nil
+					})
+				}()
+				synctest.Wait()
+				panic("fetcher panic")
+			})
+		}()
+		synctest.Wait()
+		if calls != 1 || waiterValue != "retry" || waiterErr != nil {
+			t.Fatalf("waiter got (%v, %v) in %d calls, want (retry, nil) in one call", waiterValue, waiterErr, calls)
+		}
+
+		value, err := c.Fetch("other", func() (interface{}, bool, error) {
+			return "reused", true, nil
+		})
+		if value != "reused" || err != nil {
+			t.Fatalf("fetch reusing limiter got (%v, %v), want (reused, nil)", value, err)
+		}
+	})
 }
 
 func TestFetchContextFetcherPanicReleasesFlightAndLimiter(t *testing.T) {
@@ -584,17 +654,83 @@ type blockingGetStore struct {
 	lruStore
 	key          string
 	getCount     atomic.Int32
+	blockAt      int32
 	missObserved chan struct{}
 	resume       chan struct{}
 }
 
 func (s *blockingGetStore) Get(key string) *Item {
 	item := s.lruStore.Get(key)
-	if key == s.key && s.getCount.Add(1) == 3 {
+	if key == s.key && s.getCount.Add(1) == s.blockAt {
 		close(s.missObserved)
 		<-s.resume
 	}
 	return item
+}
+
+func TestFetchRecheckDoesNotShareStaleNegative(t *testing.T) {
+	for _, name := range []string{"Fetch", "FetchContext"} {
+		t.Run(name, func(t *testing.T) {
+			c, err := New(WithNegStale(true))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+
+			recheck, resume := make(chan struct{}), make(chan struct{})
+			c.posCache = &blockingGetStore{
+				lruStore: c.posCache, key: "key", blockAt: 2,
+				missObserved: recheck, resume: resume,
+			}
+			ownerDone := make(chan struct{})
+			go func() {
+				defer close(ownerDone)
+				f := func() (interface{}, bool, error) {
+					return "unexpected fetch", true, nil
+				}
+				var value interface{}
+				var err error
+				if name == "Fetch" {
+					value, err = c.Fetch("key", f)
+				} else {
+					value, err = c.FetchContext(context.Background(), "key", func(context.Context) (interface{}, bool, error) {
+						return f()
+					})
+				}
+				if value != "stale" || err != nil {
+					t.Errorf("owner got (%v, %v), want (stale, nil)", value, err)
+				}
+			}()
+			select {
+			case <-recheck:
+			case <-time.After(time.Second):
+				close(resume)
+				t.Fatal("owner did not recheck the cache")
+			}
+
+			ctx := &observedDoneContext{Context: context.Background(), observed: make(chan struct{})}
+			waiterDone := make(chan struct{})
+			go func() {
+				defer close(waiterDone)
+				value, err := c.FetchContext(ctx, "key", func(context.Context) (interface{}, bool, error) {
+					return "fresh", true, nil
+				})
+				if value != "fresh" || err != nil {
+					t.Errorf("waiter got (%v, %v), want (fresh, nil)", value, err)
+				}
+			}()
+			select {
+			case <-ctx.observed:
+			case <-time.After(time.Second):
+				close(resume)
+				t.Fatal("waiter did not join the fetch")
+			}
+			c.negCache.Set("key", &negCacheEntry{x: "stale"}, -time.Second)
+			close(resume)
+			<-ownerDone
+			<-waiterDone
+		})
+	}
 }
 
 func TestFetchRechecksCacheAfterInitialMiss(t *testing.T) {
@@ -633,6 +769,7 @@ func testFetchRechecksCacheAfterInitialMiss(t *testing.T, fetch func(*Cache, str
 	c.posCache = &blockingGetStore{
 		lruStore:     c.posCache,
 		key:          "key",
+		blockAt:      3,
 		missObserved: secondMissObserved,
 		resume:       resumeSecond,
 	}
@@ -802,6 +939,54 @@ func TestFetchContextCancelsWaitingForFetchLimiter(t *testing.T) {
 	}
 	if item != "second" {
 		t.Fatalf("expected retry value, got %v", item)
+	}
+}
+
+func TestWaiterRetriesAfterLeaderCancellation(t *testing.T) {
+	for _, name := range []string{"Fetch", "FetchContext"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, err := New()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var waiterValue interface{}
+				var waiterErr error
+				var calls int
+				retry := func() (interface{}, bool, error) {
+					calls++
+					return "retry", true, nil
+				}
+				_, err = c.FetchContext(ctx, "key", func(ctx context.Context) (interface{}, bool, error) {
+					go func() {
+						if name == "Fetch" {
+							waiterValue, waiterErr = c.Fetch("key", retry)
+						} else {
+							waiterValue, waiterErr = c.FetchContext(context.Background(), "key", func(context.Context) (interface{}, bool, error) {
+								return retry()
+							})
+						}
+					}()
+					synctest.Wait()
+					if calls != 0 {
+						t.Error("waiter fetched before the leader was canceled")
+					}
+					cancel()
+					return nil, false, ctx.Err()
+				})
+				synctest.Wait()
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("leader got %v, want context.Canceled", err)
+				}
+				if calls != 1 || waiterValue != "retry" || waiterErr != nil {
+					t.Fatalf("waiter got (%v, %v) in %d calls, want (retry, nil) in one call", waiterValue, waiterErr, calls)
+				}
+			})
+		})
 	}
 }
 
