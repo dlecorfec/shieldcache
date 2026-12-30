@@ -185,9 +185,10 @@ missing objects, or temporarily invalid objects.
 
 Use `WithNegSize`, `WithNegPruneSize`, and `WithNegTTL` to configure it.
 
-Expired negative entries are treated as misses by default. Use
-`WithNegStale(true)` to serve an expired negative entry once before removing it,
-so the following request refetches.
+By default, the cache discards expired negative entries. It rechecks both
+caches before fetching, including when another caller has already removed or
+replaced the entry. With `WithNegStale(true)`, only the caller that removes
+the expired entry can serve it once.
 
 ### Fetch Concurrency Limits
 

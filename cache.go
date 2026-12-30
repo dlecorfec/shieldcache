@@ -553,25 +553,29 @@ func (c *Cache) tryCache(lookup *cacheLookup, completed, starting *fetchCall) (i
 		return completed.item, true, completed.err, false
 	}
 
-	if item := c.posCache.Get(key); item != nil {
-		if !item.Expired() {
-			return item.Value(), true, nil, false
-		}
-		if c.useStale(item) {
-			atomic.AddUint64(&c.staleHits, 1)
-			return item.Value(), true, nil, true
-		}
-		// Backend failures leave the old positive in place. Only fall through
-		// for a shareable error; cancellation must not expose an older failure.
-		if completed == nil || completed.entry == nil || completed.err == nil {
-			if starting != nil {
-				starting.priorNegative = c.negCache.peek(key)
+	for {
+		if item := c.posCache.Get(key); item != nil {
+			if !item.Expired() {
+				return item.Value(), true, nil, false
 			}
-			return nil, false, nil, false
+			if c.useStale(item) {
+				atomic.AddUint64(&c.staleHits, 1)
+				return item.Value(), true, nil, true
+			}
+			// Backend failures leave the old positive in place. Only fall through
+			// for a shareable error; cancellation must not expose an older failure.
+			if completed == nil || completed.entry == nil || completed.err == nil {
+				if starting != nil {
+					starting.priorNegative = c.negCache.peek(key)
+				}
+				return nil, false, nil, false
+			}
 		}
-	}
 
-	if item := c.negCache.Get(key); item != nil {
+		item := c.negCache.Get(key)
+		if item == nil {
+			break
+		}
 		// Eviction of the positive must not revive the old error for waiters
 		// or for the waiter that takes ownership of the retry.
 		if item == lookup.skipNegative {
@@ -583,7 +587,9 @@ func (c *Cache) tryCache(lookup *cacheLookup, completed, starting *fetchCall) (i
 		if item.Expired() {
 			removed := c.negCache.deleteIf(key, item)
 			if !removed || !c.negStale {
-				return nil, false, nil, false
+				// A refresh may have updated either cache. If both miss, a
+				// waiter can still use its completed fetch while it is fresh.
+				continue
 			}
 		}
 		ne := item.Value().(*negCacheEntry)

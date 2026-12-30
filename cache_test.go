@@ -660,6 +660,13 @@ type blockingGetStore struct {
 	resume       chan struct{}
 }
 
+func newBlockingGetStore(store lruStore, key string, at int32) *blockingGetStore {
+	return &blockingGetStore{
+		lruStore: store, key: key, blockAt: at,
+		missObserved: make(chan struct{}), resume: make(chan struct{}),
+	}
+}
+
 func (s *blockingGetStore) Get(key string) *Item {
 	item := s.lruStore.Get(key)
 	if key == s.key && s.getCount.Add(1) == s.blockAt {
@@ -919,6 +926,92 @@ func TestExpiredNegativeDoesNotRemoveReplacement(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestOwnerRechecksAfterConcurrentRefresh(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		valid bool
+	}{
+		{name: "positive", valid: true},
+		{name: "negative", valid: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, err := New(WithNegStale(true))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+
+				// Let the initial lookup miss, then pause each half of the owner's recheck.
+				pos := newBlockingGetStore(c.posCache, "key", 2)
+				neg := newBlockingGetStore(c.negCache, "key", 2)
+				c.posCache, c.negCache = pos, neg
+				var value interface{}
+				var fetchErr error
+				go func() {
+					value, fetchErr = c.Fetch("key", func() (interface{}, bool, error) {
+						return "unexpected fetch", true, nil
+					})
+				}()
+				<-pos.missObserved
+				c.negCache.Set("key", &negCacheEntry{x: "expired"}, -time.Second)
+				close(pos.resume)
+				<-neg.missObserved
+				c.enqueueFetch("key", func() (interface{}, bool, error) {
+					return "refreshed", tt.valid, nil
+				}, nil)
+				synctest.Wait()
+				close(neg.resume)
+				synctest.Wait()
+
+				if value != "refreshed" || fetchErr != nil || c.NewFetches() != 0 {
+					t.Fatalf("got (%v, %v) with %d foreground fetches, want the refresh without fetching", value, fetchErr, c.NewFetches())
+				}
+			})
+		})
+	}
+}
+
+func TestWaiterSharesFreshResultAfterExpiredNegative(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := New(WithSize(0), WithNegTTL(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		// Pause the waiter after the leader's fresh result has been evicted.
+		recheck := newBlockingGetStore(c.posCache, "key", 4)
+		c.posCache = recheck
+		var value interface{}
+		var waiterErr error
+		_, err = c.Fetch("key", func() (interface{}, bool, error) {
+			go func() {
+				value, waiterErr = c.FetchContext(context.Background(), "key", func(context.Context) (interface{}, bool, error) {
+					return "duplicate", true, nil
+				})
+			}()
+			synctest.Wait()
+			return "shared", true, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-recheck.missObserved
+		_, err = c.Fetch("key", func() (interface{}, bool, error) {
+			return "expired", false, nil
+		})
+		close(recheck.resume)
+		synctest.Wait()
+		if err != nil || waiterErr != nil || value != "shared" {
+			t.Fatalf("second fetch error %v, waiter got (%v, %v), want (shared, nil)", err, value, waiterErr)
+		}
+		if stats := c.Stats(); stats.NewFetches != 2 || stats.NegativeHits != 0 || stats.NegativeSize != 0 {
+			t.Fatalf("expected the expired negative to be discarded without a third fetch, got %+v", stats)
+		}
+	})
 }
 
 func TestStaleValidatorPanicReleasesFlight(t *testing.T) {
@@ -1388,20 +1481,14 @@ func TestWaiterSkipsPriorErrorAcrossCacheOnlyFlight(t *testing.T) {
 		c.posCache.Set("key", "stale", -time.Second)
 		c.negCache.Set("key", &negCacheEntry{err: priorErr}, time.Minute)
 
-		pause := func(store lruStore, at int32) *blockingGetStore {
-			return &blockingGetStore{
-				lruStore: store, key: "key", blockAt: at,
-				missObserved: make(chan struct{}), resume: make(chan struct{}),
-			}
-		}
 		// After the leader's two lookups and the waiter's first, pause an
 		// independent caller that saw the stale positive before eviction.
-		otherMiss := pause(c.posCache, 4)
+		otherMiss := newBlockingGetStore(c.posCache, "key", 4)
 		c.posCache = otherMiss
 		// The inner store pauses the waiter, so the other caller reaches
 		// the outer store first, while it owns the next flight.
-		waiterCheck := pause(c.negCache, 1)
-		otherCheck := pause(waiterCheck, 1)
+		waiterCheck := newBlockingGetStore(c.negCache, "key", 1)
+		otherCheck := newBlockingGetStore(waiterCheck, "key", 1)
 		c.negCache = otherCheck
 
 		ctx, cancel := context.WithCancel(context.Background())
