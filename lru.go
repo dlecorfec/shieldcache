@@ -17,13 +17,16 @@ func (i *Item) Value() interface{} {
 	return i.value
 }
 
-// Expired returns true if the item has expired
+// Expired reports whether the item has expired. A zero TTL expires immediately.
 func (i *Item) Expired() bool {
-	return i.ttl == 0 || time.Now().After(i.expiration)
+	return itemExpired(i.ttl, i.expiration)
 }
 
-// TTL returns the remaining time to live
-// Returns negative value if expired
+func itemExpired(ttl time.Duration, expiration time.Time) bool {
+	return ttl == 0 || time.Now().After(expiration)
+}
+
+// TTL returns the time until expiration. Use Expired to check freshness.
 func (i *Item) TTL() time.Duration {
 	return time.Until(i.expiration)
 }

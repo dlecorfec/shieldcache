@@ -289,6 +289,10 @@ foo, ok := cache.GetValue("foo:123")
 Use `GenericLRUCache[K, V]` when you want a simple typed LRU cache and do not
 need the higher-level `Fetch` behavior.
 
+Both LRUs return stored items from `Get` even if they have expired. Check
+`item.Expired()` for freshness. A zero TTL expires immediately, even at the
+insertion timestamp.
+
 For large structs, prefer storing pointers:
 
 ```go

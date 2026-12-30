@@ -2,6 +2,7 @@ package shieldcache
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -106,6 +107,26 @@ func TestGenericLRUCacheExpiration(t *testing.T) {
 	if item == nil || !item.Expired() {
 		t.Fatal("Expected item to be expired")
 	}
+}
+
+func TestLRUZeroTTLExpiresImmediately(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := NewLRUCache(1, 1)
+		generic := NewGenericLRUCache[string, string](1, 1)
+		cache.Set("key", "value", 0)
+		generic.Set("key", "value", 0)
+
+		item, typed := cache.Get("key"), generic.Get("key")
+		if item == nil || typed == nil {
+			t.Fatal("expected both caches to retain the zero-TTL item")
+		}
+		if item.TTL() != 0 || typed.TTL() != 0 {
+			t.Fatal("expected lookup at the insertion timestamp")
+		}
+		if expired, typedExpired := item.Expired(), typed.Expired(); !expired || !typedExpired {
+			t.Fatalf("zero-TTL expiration at insertion: LRUCache=%v, GenericLRUCache=%v, want both true", expired, typedExpired)
+		}
+	})
 }
 
 // TestGenericLRUCacheLRUEviction tests LRU eviction
