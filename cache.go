@@ -32,9 +32,8 @@ type Cache struct {
 	negTTL       time.Duration // how long until a neg entry is considered stale
 	negStale     bool          // allow serving stale negative cache entries once
 
-	fetching  map[string]struct{} // is an item being fetched?
-	fetchLock sync.Mutex          // guard access to "fetching" map
-	fetchCond *sync.Cond          // for waking up goroutines waiting for a fetcher
+	fetching  map[string]*fetchCall // in-flight fetches, keyed by cache key
+	fetchLock sync.Mutex            // guard access to "fetching" map
 
 	fetchQueue  chan fetchReq       // queue for async fetches
 	queued      map[string]struct{} // is an item already queued?
@@ -106,6 +105,13 @@ type fetchReq struct {
 	key  string
 	f    Fetcher
 	fctx ContextFetcher
+}
+
+type fetchCall struct {
+	done        chan struct{}
+	item        interface{}
+	err         error
+	shareResult bool
 }
 
 // negCacheEntry stores an invalid fetch result for negative caching
@@ -267,8 +273,7 @@ func New(opts ...Option) (*Cache, error) {
 	c.negCache = newLRUStore(int64(c.negSize), uint32(c.negPruneSize), c.shards)
 
 	// for cache locking
-	c.fetching = make(map[string]struct{})
-	c.fetchCond = sync.NewCond(&c.fetchLock)
+	c.fetching = make(map[string]*fetchCall)
 
 	// for async stale fetch
 	c.fetchQueue = make(chan fetchReq, c.staleQueueSize)
@@ -296,9 +301,6 @@ func (c *Cache) CloseContext(ctx context.Context) error {
 	}
 	c.closeOnce.Do(func() {
 		atomic.StoreUint32(&c.closed, 1)
-		c.fetchLock.Lock()
-		c.fetchCond.Broadcast()
-		c.fetchLock.Unlock()
 		c.queuedLock.Lock()
 		close(c.done)
 		c.queuedLock.Unlock()
@@ -373,65 +375,54 @@ func (c *Cache) Fetch(key string, f Fetcher) (interface{}, error) {
 		return item, err
 	}
 
-	c.fetchLock.Lock()
-	_, fetching := c.fetching[key]
-	if !fetching {
-		c.fetching[key] = struct{}{}
+	for {
+		if atomic.LoadUint32(&c.closed) != 0 {
+			return nil, ErrClosed
+		}
+
+		c.fetchLock.Lock()
+		call, fetching := c.fetching[key]
+		if !fetching {
+			call = &fetchCall{done: make(chan struct{})}
+			c.fetching[key] = call
+			c.fetchLock.Unlock()
+
+			item, cached, err, refresh = c.tryCache(key)
+			if refresh {
+				c.enqueueFetch(key, f, nil)
+			}
+			if cached {
+				c.endFetch(key, call, item, err, true)
+				return item, err
+			}
+
+			return c.runFetch(key, call, context.Background(), func() (interface{}, error, bool) {
+				item, err := c.cacheItem(key, f)
+				return item, err, true
+			})
+		}
 		c.fetchLock.Unlock()
+
+		select {
+		case <-call.done:
+		case <-c.done:
+			return nil, ErrClosed
+		}
+		if atomic.LoadUint32(&c.closed) != 0 {
+			return nil, ErrClosed
+		}
+
 		item, cached, err, refresh = c.tryCache(key)
 		if refresh {
 			c.enqueueFetch(key, f, nil)
 		}
 		if cached {
-			c.endFetch(key)
-			c.fetchCond.Broadcast()
 			return item, err
 		}
-		if err := c.acquireFetch(context.Background()); err != nil {
-			c.endFetch(key)
-			c.fetchCond.Broadcast()
-			return nil, err
-		}
-		atomic.AddUint64(&c.newFetches, 1)
-		item, err = c.cacheItem(key, f)
-		if err != nil {
-			atomic.AddUint64(&c.fetchErrors, 1)
-		}
-		<-c.fetchLimiter
-		c.endFetch(key)
-		c.fetchCond.Broadcast()
-		return item, err
-	}
-
-	for {
-		if atomic.LoadUint32(&c.closed) != 0 {
-			c.fetchLock.Unlock()
-			return nil, ErrClosed
-		}
-		c.fetchCond.Wait()
-		_, ok := c.fetching[key]
-		if !ok {
-			break
+		if call.shareResult {
+			return call.item, call.err
 		}
 	}
-	c.fetchLock.Unlock()
-
-	item, cached, err, refresh = c.tryCache(key)
-	if refresh {
-		c.enqueueFetch(key, f, nil)
-	}
-	if cached {
-		return item, err
-	}
-	if err := c.acquireFetch(context.Background()); err != nil {
-		return nil, err
-	}
-	item, _, err = f()
-	if err != nil {
-		atomic.AddUint64(&c.fetchErrors, 1)
-	}
-	<-c.fetchLimiter
-	return item, err
 }
 
 // FetchContext is like Fetch, but the context can cancel waiting for another
@@ -458,79 +449,88 @@ func (c *Cache) FetchContext(ctx context.Context, key string, f ContextFetcher) 
 		return item, err
 	}
 
-	// entry not in cache
-	c.fetchLock.Lock()
-	_, fetching := c.fetching[key]
-	if !fetching {
-		// nobody is fetching it yet, let's do it
-		c.fetching[key] = struct{}{}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if atomic.LoadUint32(&c.closed) != 0 {
+			return nil, ErrClosed
+		}
+
+		c.fetchLock.Lock()
+		call, fetching := c.fetching[key]
+		if !fetching {
+			call = &fetchCall{done: make(chan struct{})}
+			c.fetching[key] = call
+			c.fetchLock.Unlock()
+
+			// A previous fetch may have populated the cache after our initial miss.
+			item, cached, err, refresh = c.tryCache(key)
+			if refresh {
+				c.enqueueFetch(key, nil, f)
+			}
+			if cached {
+				c.endFetch(key, call, item, err, true)
+				return item, err
+			}
+
+			return c.runFetch(key, call, ctx, func() (interface{}, error, bool) {
+				item, err := c.cacheItemContext(ctx, key, f)
+				shareResult := true
+				if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+					shareResult = false
+				}
+				return item, err, shareResult
+			})
+		}
 		c.fetchLock.Unlock()
-		// A previous fetch may have populated the cache after our initial miss.
+
+		select {
+		case <-call.done:
+		case <-c.done:
+			return nil, ErrClosed
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if atomic.LoadUint32(&c.closed) != 0 {
+			return nil, ErrClosed
+		}
+
 		item, cached, err, refresh = c.tryCache(key)
 		if refresh {
 			c.enqueueFetch(key, nil, f)
 		}
 		if cached {
-			c.endFetch(key)
-			c.fetchCond.Broadcast()
 			return item, err
 		}
-		if err := c.acquireFetch(ctx); err != nil {
-			c.endFetch(key)
-			c.fetchCond.Broadcast()
-			return nil, err
-		}
-		atomic.AddUint64(&c.newFetches, 1)
-		item, err = c.cacheItemContext(ctx, key, f)
-		if err != nil {
-			atomic.AddUint64(&c.fetchErrors, 1)
-		}
-		<-c.fetchLimiter
-		c.endFetch(key)
-		c.fetchCond.Broadcast()
-		return item, err
-	}
-	// wait for the fetcher to finish
-	stopContextBroadcast := context.AfterFunc(ctx, func() {
-		c.fetchLock.Lock()
-		c.fetchCond.Broadcast()
-		c.fetchLock.Unlock()
-	})
-	defer stopContextBroadcast()
-	for {
-		if err := ctx.Err(); err != nil {
-			c.fetchLock.Unlock()
-			return nil, err
-		}
-		if atomic.LoadUint32(&c.closed) != 0 {
-			c.fetchLock.Unlock()
-			return nil, ErrClosed
-		}
-		c.fetchCond.Wait()
-		_, ok := c.fetching[key]
-		if !ok {
-			break
+		if call.shareResult {
+			return call.item, call.err
 		}
 	}
-	c.fetchLock.Unlock()
+}
 
-	// get the hopefully newly cached entry
-	item, cached, err, refresh = c.tryCache(key)
-	if refresh {
-		c.enqueueFetch(key, nil, f)
-	}
-	if cached {
-		return item, err
-	}
-	// last resort (if too small a cache)
-	if err := c.acquireFetch(ctx); err != nil {
+func (c *Cache) runFetch(key string, call *fetchCall, ctx context.Context, fetch func() (interface{}, error, bool)) (item interface{}, err error) {
+	acquired := false
+	shareResult := false
+	defer func() {
+		if acquired {
+			<-c.fetchLimiter
+		}
+		c.endFetch(key, call, item, err, shareResult)
+	}()
+
+	if err = c.acquireFetch(ctx); err != nil {
 		return nil, err
 	}
-	item, _, err = f(ctx)
+	acquired = true
+	atomic.AddUint64(&c.newFetches, 1)
+	item, err, shareResult = fetch()
 	if err != nil {
 		atomic.AddUint64(&c.fetchErrors, 1)
 	}
-	<-c.fetchLimiter
 	return item, err
 }
 
@@ -679,10 +679,16 @@ func (c *Cache) endQueuing(key string) {
 	c.queuedLock.Unlock()
 }
 
-// endFetch marks an item as not being fetched anymore.
-func (c *Cache) endFetch(key string) {
+// endFetch publishes a fetch result and wakes any callers waiting on it.
+func (c *Cache) endFetch(key string, call *fetchCall, item interface{}, err error, shareResult bool) {
 	c.fetchLock.Lock()
-	delete(c.fetching, key)
+	call.item = item
+	call.err = err
+	call.shareResult = shareResult
+	if c.fetching[key] == call {
+		delete(c.fetching, key)
+	}
+	close(call.done)
 	c.fetchLock.Unlock()
 }
 

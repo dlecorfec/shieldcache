@@ -425,6 +425,161 @@ func TestFetchContextPassesContext(t *testing.T) {
 	}
 }
 
+type observedDoneContext struct {
+	context.Context
+	observed chan struct{}
+	once     sync.Once
+}
+
+func (c *observedDoneContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.observed) })
+	return c.Context.Done()
+}
+
+func TestFetchContextSharesResultWhenCacheTooSmall(t *testing.T) {
+	c, err := New(WithSize(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	firstDone := make(chan struct{})
+	secondDone := make(chan struct{})
+	secondWaiting := make(chan struct{})
+	var secondCalls atomic.Int32
+	var firstValue, secondValue interface{}
+	var firstErr, secondErr error
+
+	go func() {
+		defer close(firstDone)
+		firstValue, firstErr = c.FetchContext(context.Background(), "key", func(context.Context) (interface{}, bool, error) {
+			close(firstStarted)
+			<-releaseFirst
+			return "shared", true, nil
+		})
+	}()
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first fetch")
+	}
+
+	ctx := &observedDoneContext{
+		Context:  context.Background(),
+		observed: secondWaiting,
+	}
+	go func() {
+		defer close(secondDone)
+		secondValue, secondErr = c.FetchContext(ctx, "key", func(context.Context) (interface{}, bool, error) {
+			secondCalls.Add(1)
+			return "duplicate", true, nil
+		})
+	}()
+	select {
+	case <-secondWaiting:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for second caller to join the fetch")
+	}
+
+	close(releaseFirst)
+	select {
+	case <-firstDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first fetch to finish")
+	}
+	select {
+	case <-secondDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for second fetch to finish")
+	}
+
+	if firstErr != nil || secondErr != nil {
+		t.Fatalf("fetch errors: first=%v, second=%v", firstErr, secondErr)
+	}
+	if firstValue != "shared" || secondValue != "shared" {
+		t.Fatalf("got values first=%v, second=%v, want shared", firstValue, secondValue)
+	}
+	if calls := secondCalls.Load(); calls != 0 {
+		t.Fatalf("second fetcher called %d times, want 0", calls)
+	}
+}
+
+func TestFetchContextFetcherPanicReleasesFlightAndLimiter(t *testing.T) {
+	c, err := New(WithSize(0), WithFetchers(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	firstDone := make(chan struct{})
+	secondDone := make(chan struct{})
+	secondWaiting := make(chan struct{})
+	firstPanic := make(chan interface{}, 1)
+	var secondValue interface{}
+	var secondErr error
+	var secondCalls atomic.Int32
+
+	go func() {
+		defer close(firstDone)
+		defer func() { firstPanic <- recover() }()
+		_, _ = c.FetchContext(context.Background(), "key", func(context.Context) (interface{}, bool, error) {
+			close(firstStarted)
+			<-releaseFirst
+			panic("fetcher panic")
+		})
+	}()
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first fetch")
+	}
+
+	ctx := &observedDoneContext{
+		Context:  context.Background(),
+		observed: secondWaiting,
+	}
+	go func() {
+		defer close(secondDone)
+		secondValue, secondErr = c.FetchContext(ctx, "key", func(context.Context) (interface{}, bool, error) {
+			secondCalls.Add(1)
+			return "retry", true, nil
+		})
+	}()
+	select {
+	case <-secondWaiting:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for second caller to join the fetch")
+	}
+
+	close(releaseFirst)
+	select {
+	case <-firstDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for panicking fetch to unwind")
+	}
+	select {
+	case <-secondDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for retry fetch")
+	}
+	if got := <-firstPanic; got != "fetcher panic" {
+		t.Fatalf("got panic %v, want %q", got, "fetcher panic")
+	}
+	if secondErr != nil {
+		t.Fatalf("retry fetch failed: %v", secondErr)
+	}
+	if secondValue != "retry" {
+		t.Fatalf("got retry value %v, want %q", secondValue, "retry")
+	}
+	if calls := secondCalls.Load(); calls != 1 {
+		t.Fatalf("retry fetcher called %d times, want 1", calls)
+	}
+}
+
 type blockingGetStore struct {
 	lruStore
 	key          string
